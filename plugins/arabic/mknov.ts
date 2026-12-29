@@ -834,7 +834,7 @@ function decodeChapter(content: string, cmap: Record<string, string>): string {
 class MKNOV implements Plugin.PluginBase {
   id = 'mknov';
   name = 'مملكه الروايات';
-  version = '1.0.1';
+  version = '1.0.2';
   icon = 'src/ar/mknov/icon.png';
   site = 'https://mknov.com';
 
@@ -935,6 +935,7 @@ class MKNOV implements Plugin.PluginBase {
       }
     }
 
+    chapters.sort((a, b) => (a.chapterNumber || 0) - (b.chapterNumber || 0));
     novel.chapters = chapters;
     return novel;
   }
