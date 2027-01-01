@@ -37,7 +37,7 @@ type ChaptersPack = {
 class GalaxyNovels implements Plugin.PluginBase {
   id = 'galaxynovels';
   name = 'Galaxy Novels';
-  version = '1.1.2';
+  version = '1.2.0';
   icon = 'src/ar/galaxynovels/icon.png';
   site = 'https://galaxynovels.com/';
 
@@ -65,6 +65,21 @@ class GalaxyNovels implements Plugin.PluginBase {
   } satisfies Filters;
 
   private baseUrl = 'https://galaxynovels.com';
+  // Galaxy rate-limits bursts and starts asking for a human check after
+  // roughly fifty rapid chapter requests, which is exactly the shape a
+  // bulk download makes. Space chapter requests out and retry the
+  // transient blocks with backoff instead of failing the whole batch.
+  private static readonly CHAPTER_INTERVAL_MS = 2000;
+  private static readonly RETRY_DELAYS_MS = [4000, 10000, 20000];
+  private static lastChapterRequestAt = 0;
+  private static chapterQueue: Promise<unknown> = Promise.resolve();
+
+  private headers = {
+    'User-Agent':
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+    Referer: 'https://galaxynovels.com/',
+    'Accept-Language': 'ar,en;q=0.8',
+  };
 
   private toChapterPath(url: string | undefined): string {
     if (!url) return '';
@@ -77,7 +92,14 @@ class GalaxyNovels implements Plugin.PluginBase {
   ): Plugin.ChapterItem {
     return {
       name: ch.label + (ch.title ? `: ${ch.title}` : ''),
-      path: this.toChapterPath(ch.url) || `${novelPath}chapter-${ch.id}/`,
+      // Keep the lightweight content endpoint the manifest gives us; the
+      // chapter page is the heavy, check-prone route. It rides in the
+      // fragment so the stored path still starts with the canonical URL.
+      path:
+        (this.toChapterPath(ch.url) || `${novelPath}chapter-${ch.id}/`) +
+        (ch.content_api
+          ? `#content_api=${encodeURIComponent(ch.content_api)}`
+          : ''),
       chapterNumber: ch.position,
       releaseTime: ch.date_iso?.split('T')[0] || '',
     };
@@ -131,20 +153,76 @@ class GalaxyNovels implements Plugin.PluginBase {
     }
   }
 
-  private async fetchHtml(url: string): Promise<string> {
-    const res = await fetchApi(url);
+  private async fetchWithRetry(url: string) {
+    let res = await fetchApi(url, { headers: this.headers });
+    for (const delay of GalaxyNovels.RETRY_DELAYS_MS) {
+      if (![403, 408, 425, 429, 500, 502, 503, 504].includes(res.status)) {
+        break;
+      }
+      await new Promise(resolve =>
+        setTimeout(resolve, delay + Math.random() * 1000),
+      );
+      res = await fetchApi(url, { headers: this.headers });
+    }
     if (!res.ok) {
       throw new Error(`Could not reach site (${res.status})`);
     }
-    return res.text();
+    return res;
+  }
+
+  private async fetchHtml(url: string): Promise<string> {
+    return (await this.fetchWithRetry(url)).text();
   }
 
   private async fetchJson<T>(url: string): Promise<T> {
-    const res = await fetchApi(url);
-    if (!res.ok) {
-      throw new Error(`Could not reach site (${res.status})`);
+    return (await this.fetchWithRetry(url)).json() as Promise<T>;
+  }
+
+  /** Serialize chapter fetches at least CHAPTER_INTERVAL_MS apart. */
+  private throttled<T>(task: () => Promise<T>): Promise<T> {
+    const run = async (): Promise<T> => {
+      const wait =
+        GalaxyNovels.lastChapterRequestAt +
+        GalaxyNovels.CHAPTER_INTERVAL_MS -
+        Date.now();
+      if (wait > 0) {
+        await new Promise(resolve => setTimeout(resolve, wait));
+      }
+      GalaxyNovels.lastChapterRequestAt = Date.now();
+      return task();
+    };
+    const result = GalaxyNovels.chapterQueue.then(run, run);
+    GalaxyNovels.chapterQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  /** Pull chapter HTML/text out of whatever shape content_api returns. */
+  private extractContentApiBody(payload: unknown): string {
+    if (typeof payload === 'string') return payload;
+    if (Array.isArray(payload)) {
+      const parts = payload
+        .map(item => this.extractContentApiBody(item))
+        .filter(Boolean);
+      return parts.map(part => `<p>${part}</p>`).join('');
     }
-    return res.json() as Promise<T>;
+    if (payload && typeof payload === 'object') {
+      const record = payload as Record<string, unknown>;
+      for (const key of [
+        'content',
+        'html',
+        'body',
+        'text',
+        'chapter_content',
+        'paragraphs',
+        'data',
+      ]) {
+        if (key in record) {
+          const body = this.extractContentApiBody(record[key]);
+          if (body.trim()) return body;
+        }
+      }
+    }
+    return '';
   }
 
   async popularNovels(
@@ -289,33 +367,60 @@ class GalaxyNovels implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const url = `${this.baseUrl}${chapterPath}`;
-    const html = await this.fetchHtml(url);
-    const $ = loadCheerio(html);
-    // The page ships decoy and hidden elements that still carry text; drop
-    // them first so a candidate that only has hidden text does not count as
-    // the chapter body.
-    $('[data-wor-decoy], [hidden]').remove();
+    return this.throttled(async () => {
+      const [path, fragment] = chapterPath.split('#');
+      const contentApi = fragment?.startsWith('content_api=')
+        ? decodeURIComponent(fragment.slice('content_api='.length))
+        : undefined;
 
-    // The body is server-rendered inside the article marked up as
-    // https://schema.org/Chapter, as the element with itemprop="text". Pick
-    // the first candidate that actually carries text: a themed wrapper can be
-    // present but empty, and cheerio selections are always truthy.
-    for (const selector of [
-      'article[itemtype*="Chapter"] [itemprop="text"]',
-      '[itemprop="text"]',
-      '[data-wor-reader-text]',
-      '.wor-reader-text-surface',
-    ]) {
-      const candidate = $(selector);
-      if (candidate.length && candidate.text().trim()) {
-        return candidate.html() || '';
+      if (contentApi) {
+        try {
+          const endpoint = contentApi.startsWith('http')
+            ? contentApi
+            : `${this.baseUrl}${contentApi}`;
+          const res = await this.fetchWithRetry(endpoint);
+          const raw = await res.text();
+          let body = '';
+          try {
+            body = this.extractContentApiBody(JSON.parse(raw));
+          } catch {
+            body = raw;
+          }
+          if (body.includes('<')) {
+            const $body = loadCheerio(body);
+            $body('[data-wor-decoy], [hidden]').remove();
+            const text = $body('body').html() || body;
+            if ($body('body').text().trim()) return text;
+          } else if (body.trim()) {
+            return body
+              .split(/\n{2,}/)
+              .map(paragraph => `<p>${paragraph.trim()}</p>`)
+              .join('');
+          }
+        } catch {
+          // Fall through to the chapter page below.
+        }
       }
-    }
 
-    // Throw rather than return placeholder text, which the reader would show
-    // (and a download would save) as if it were the chapter.
-    throw new Error('Chapter text not found on the page, open it in WebView.');
+      const url = `${this.baseUrl}${path}`;
+      const html = await this.fetchHtml(url);
+      const $ = loadCheerio(html);
+      $('[data-wor-decoy], [hidden]').remove();
+      for (const selector of [
+        'article[itemtype*="Chapter"] [itemprop="text"]',
+        '[itemprop="text"]',
+        '[data-wor-reader-text]',
+        '.wor-reader-text-surface',
+      ]) {
+        const candidate = $(selector);
+        if (candidate.length && candidate.text().trim()) {
+          return candidate.html() || '';
+        }
+      }
+      throw new Error(
+        'Chapter text not found on the page, open it in WebView.',
+      );
+    });
   }
 
   async searchNovels(
